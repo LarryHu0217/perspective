@@ -34,12 +34,13 @@ export function restore_column_size_overrides(
     old_sizes: ColumnOverrides,
     cache = false,
 ): void {
-    if (!this._initialized) {
-        return;
+    if (cache) {
+        // The first viewer.restore() can run before activate(); draw() consumes this cache later.
+        this._cached_column_sizes = old_sizes;
     }
 
-    if (cache) {
-        this._cached_column_sizes = old_sizes;
+    if (!this._initialized) {
+        return;
     }
 
     const regular_table = this.regular_table as RegularTableWithOverrides;
