@@ -18,14 +18,14 @@ use arrow_array::builder::{
     TimestampMillisecondBuilder,
 };
 use arrow_array::cast::AsArray;
-use arrow_array::types::Int32Type;
+use arrow_array::types::{ArrowDictionaryKeyType, Int32Type};
 use arrow_array::{
     Array, ArrayAccessor, ArrayRef, BooleanArray, Date32Array, Date64Array, Decimal128Array,
-    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray,
-    RecordBatch, StringArray, Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
-    Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array,
+    DictionaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    LargeStringArray, RecordBatch, StringArray, Time32MillisecondArray, Time32SecondArray,
+    Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array, downcast_dictionary_array,
 };
 use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_ipc::writer::StreamWriter;
@@ -289,6 +289,43 @@ fn cast_to_int64(array: &ArrayRef) -> Result<Vec<i64>, Box<dyn Error>> {
     Ok(result)
 }
 
+fn extract_dictionary_scalar<K: ArrowDictionaryKeyType>(
+    array: &DictionaryArray<K>,
+    row_idx: usize,
+) -> Scalar {
+    let Some(key) = array.key(row_idx) else {
+        return Scalar::Null;
+    };
+
+    match array.values().data_type() {
+        DataType::Utf8 => {
+            let values = array
+                .values()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            if values.is_null(key) {
+                Scalar::Null
+            } else {
+                Scalar::String(values.value(key).to_string())
+            }
+        },
+        DataType::LargeUtf8 => {
+            let values = array
+                .values()
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .unwrap();
+            if values.is_null(key) {
+                Scalar::Null
+            } else {
+                Scalar::String(values.value(key).to_string())
+            }
+        },
+        _ => Scalar::String(format!("{:?}", array.slice(row_idx, 1))),
+    }
+}
+
 /// Extracts a single cell from an Arrow array as a [`Scalar`].
 fn extract_scalar(array: &ArrayRef, row_idx: usize) -> Scalar {
     if array.is_null(row_idx) {
@@ -299,11 +336,10 @@ fn extract_scalar(array: &ArrayRef, row_idx: usize) -> Scalar {
             let arr = array.as_any().downcast_ref::<StringArray>().unwrap();
             Scalar::String(arr.value(row_idx).to_string())
         },
-        DataType::Dictionary(..) => {
-            let dict = array.as_dictionary::<Int32Type>();
-            let values = dict.downcast_dict::<StringArray>().unwrap();
-            Scalar::String(values.value(row_idx).to_string())
-        },
+        DataType::Dictionary(..) => downcast_dictionary_array!(
+            array => extract_dictionary_scalar(array, row_idx),
+            _ => unreachable!("dictionary data type must downcast to a dictionary array")
+        ),
         DataType::Float64 => {
             let arr = array.as_any().downcast_ref::<Float64Array>().unwrap();
             Scalar::Float(arr.value(row_idx))
@@ -371,6 +407,58 @@ fn timestamp_to_millis(array: &ArrayRef, unit: &TimeUnit) -> ArrayRef {
     Arc::new(millis) as ArrayRef
 }
 
+fn append_dictionary_strings<K: ArrowDictionaryKeyType>(
+    array: &DictionaryArray<K>,
+    builder: &mut StringDictionaryBuilder<Int32Type>,
+) -> Result<(), Box<dyn Error>> {
+    match array.values().data_type() {
+        DataType::Utf8 => {
+            let values = array
+                .values()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for key in array.keys_iter() {
+                match key {
+                    Some(key) if !values.is_null(key) => {
+                        builder.append_value(values.value(key));
+                    },
+                    _ => builder.append_null(),
+                }
+            }
+        },
+        DataType::LargeUtf8 => {
+            let values = array
+                .values()
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .unwrap();
+            for key in array.keys_iter() {
+                match key {
+                    Some(key) if !values.is_null(key) => {
+                        builder.append_value(values.value(key));
+                    },
+                    _ => builder.append_null(),
+                }
+            }
+        },
+        data_type => {
+            return Err(format!("Cannot coerce dictionary values of type {data_type}").into());
+        },
+    }
+
+    Ok(())
+}
+
+fn coerce_dictionary(array: &ArrayRef) -> Result<ArrayRef, Box<dyn Error>> {
+    let mut builder = StringDictionaryBuilder::<Int32Type>::new();
+    downcast_dictionary_array!(
+        array => append_dictionary_strings(array, &mut builder)?,
+        _ => unreachable!("dictionary data type must downcast to a dictionary array")
+    );
+    Ok(Arc::new(builder.finish()) as ArrayRef)
+}
+
 fn coerce_column(
     name: &str,
     field: &Field,
@@ -381,7 +469,14 @@ fn coerce_column(
             Field::new(name, field.data_type().clone(), true),
             array.clone(),
         )),
-        DataType::Dictionary(..) => Ok((Field::new(name, dict_data_type(), true), array.clone())),
+        DataType::Dictionary(_, value_type)
+            if matches!(value_type.as_ref(), DataType::Utf8 | DataType::LargeUtf8) =>
+        {
+            Ok((
+                Field::new(name, dict_data_type(), true),
+                coerce_dictionary(array)?,
+            ))
+        },
         DataType::Utf8 => {
             let arr = array.as_any().downcast_ref::<StringArray>().unwrap();
             let mut builder = StringDictionaryBuilder::<Int32Type>::new();
@@ -1111,5 +1206,29 @@ impl VirtualDataSlice {
 
             Ok(value.write_to(col)?)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::types::UInt8Type;
+
+    use super::*;
+
+    #[test]
+    fn extracts_large_string_dictionary_with_uint8_keys() {
+        let keys = UInt8Array::from(vec![Some(1), Some(0), Some(2), None]);
+        let values = LargeStringArray::from(vec![Some("zero"), Some("one"), None]);
+        let dictionary =
+            DictionaryArray::<UInt8Type>::try_new(keys, Arc::new(values) as ArrayRef).unwrap();
+        let array = Arc::new(dictionary) as ArrayRef;
+
+        assert_eq!(extract_scalar(&array, 0), Scalar::String("one".to_string()));
+        assert_eq!(
+            extract_scalar(&array, 1),
+            Scalar::String("zero".to_string())
+        );
+        assert_eq!(extract_scalar(&array, 2), Scalar::Null);
+        assert_eq!(extract_scalar(&array, 3), Scalar::Null);
     }
 }

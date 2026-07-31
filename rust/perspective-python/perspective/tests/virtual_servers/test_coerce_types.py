@@ -15,7 +15,8 @@ import json
 from decimal import Decimal
 
 import pyarrow as pa
-import pyarrow.ipc as ipc
+import pytest
+from pyarrow import ipc
 
 from perspective import VirtualDataSlice
 
@@ -112,6 +113,29 @@ class TestCoerceLargeUtf8:
         table = pa.table({"col": pa.array(["hello", "", None], type=pa.large_utf8())})
         result = round_trip(table)
         assert result["col"] == ["hello", "", None]
+
+
+class TestCoerceDictionary:
+    @pytest.mark.parametrize(
+        "index_type",
+        [
+            pa.int8(),
+            pa.int16(),
+            pa.int32(),
+            pa.int64(),
+            pa.uint8(),
+            pa.uint16(),
+            pa.uint32(),
+            pa.uint64(),
+        ],
+    )
+    @pytest.mark.parametrize("value_type", [pa.utf8(), pa.large_utf8()])
+    def test_coerce_string_dictionary(self, index_type, value_type):
+        indices = pa.array([0, 1, None, 2, 0], type=index_type)
+        values = pa.array(["alpha", "beta", None], type=value_type)
+        dictionary = pa.DictionaryArray.from_arrays(indices, values)
+        result = round_trip(pa.table({"col": dictionary}))
+        assert result["col"] == ["alpha", "beta", None, None, "alpha"]
 
 
 class TestCoerceDecimal128:
